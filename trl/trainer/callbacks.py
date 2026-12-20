@@ -14,13 +14,16 @@
 
 import logging
 import os
+from pathlib import Path
 
 import pandas as pd
 import torch
 from accelerate import Accelerator
 from accelerate.state import AcceleratorState
 from accelerate.utils import gather_object
-from safetensors.torch import load_file, save_file
+from huggingface_hub import create_repo, upload_file
+from safetensors import safe_open
+from safetensors.torch import save_file
 from transformers import (
     GenerationConfig,
     PreTrainedModel,
@@ -32,7 +35,7 @@ from transformers import (
     TrainingArguments,
     is_wandb_available,
 )
-from transformers.trainer_utils import PREFIX_CHECKPOINT_DIR, has_length
+from transformers.trainer_utils import PREFIX_CHECKPOINT_DIR, HubStrategy, has_length
 from transformers.utils import is_rich_available
 
 from ..data_utils import maybe_apply_chat_template
@@ -591,6 +594,12 @@ class WeaveCallback(TrainerCallback):
 
 
 BEMA_STATE_NAME = "bema_state.safetensors"
+# The Trainer calls `on_push_begin` before it pushes a checkpoint from transformers 5.0 on
+_SUPPORTS_ON_PUSH_BEGIN = hasattr(TrainerCallback, "on_push_begin")
+
+
+def _pushes_checkpoints(args: TrainingArguments) -> bool:
+    return args.hub_strategy in (HubStrategy.CHECKPOINT, HubStrategy.ALL_CHECKPOINTS)
 
 
 class BEMACallback(TrainerCallback):
@@ -625,6 +634,10 @@ class BEMACallback(TrainerCallback):
     $$
     \beta_t = (\rho + \gamma \cdot t)^{-\kappa}.
     $$
+
+    The callback saves its state with each checkpoint, so a run resumed from a checkpoint continues the same BEMA
+    model. Callbacks don't receive the checkpoint passed to [`~transformers.Trainer.train`]: to resume from a checkpoint
+    outside `output_dir`, also set `resume_from_checkpoint` in the training arguments.
 
     Args:
         update_freq (`int`, *optional*, defaults to `400`):
@@ -684,6 +697,8 @@ class BEMACallback(TrainerCallback):
         self.theta0_params = []  # θ₀ buffers (on self.device)
         self.ema_params = []  # EMA buffers (on self.device)
         self.running_model = None  # a copy of the model to run BEMA on
+        self._saved_step = None  # step of the checkpoint that holds the BEMA state
+        self._hub_repo_id = None  # Hub repository of the checkpoints, when the callback pushes the BEMA state itself
 
     @staticmethod
     def _unwrap_model(model):
@@ -729,24 +744,90 @@ class BEMACallback(TrainerCallback):
             self.theta0_params.append(theta0)
             self.ema_params.append(theta0.clone())  # initialize EMA with θ₀
 
+        self._saved_step = None
+        if state.is_hyper_param_search and state.trial_name is None:
+            logger.warning(
+                "BEMACallback finds the checkpoint folder of a hyperparameter search trial by the trial's name, and "
+                "this trial has none: its checkpoints don't hold the BEMA state. Pass `hp_name` to "
+                "`Trainer.hyperparameter_search` to name the trials."
+            )
         # A resumed run continues from the BEMA state that its checkpoint holds: θ₀, the EMA and the BEMA model
         if state.global_step > 0:
-            self._load_state(os.path.join(args.output_dir, f"{PREFIX_CHECKPOINT_DIR}-{state.global_step}"))
+            self._load_state(self._resume_checkpoint(args, state), state.global_step)
 
-    def _load_state(self, checkpoint: str):
-        path = os.path.join(checkpoint, BEMA_STATE_NAME)
-        if not os.path.isfile(path):
+    @staticmethod
+    def _checkpoint_dir(args: TrainingArguments, state: TrainerState) -> str | None:
+        """Return the folder of this run's checkpoint at `state.global_step`, or `None` when the trial has no name."""
+        run_dir = args.output_dir
+        if state.is_hyper_param_search:
+            # Each trial saves its checkpoints in a run folder of its own
+            if state.trial_name is None:
+                return None
+            run_dir = os.path.join(run_dir, state.trial_name)
+        return os.path.join(run_dir, f"{PREFIX_CHECKPOINT_DIR}-{state.global_step}")
+
+    def _resume_checkpoint(self, args: TrainingArguments, state: TrainerState) -> str | None:
+        # Callbacks don't receive the checkpoint passed to `Trainer.train`. `args.resume_from_checkpoint` names it when
+        # it is a path; otherwise it is this run's checkpoint at the resumed step, which `resume_from_checkpoint=True`
+        # picks.
+        if args.resume_from_checkpoint is not None and os.path.isdir(args.resume_from_checkpoint):
+            return args.resume_from_checkpoint
+        return self._checkpoint_dir(args, state)
+
+    def _load_state(self, checkpoint: str | None, step: int):
+        path = None if checkpoint is None else os.path.join(checkpoint, BEMA_STATE_NAME)
+        if path is None or not os.path.isfile(path):
             logger.warning(
                 f"Checkpoint {checkpoint} holds no BEMA state ({BEMA_STATE_NAME}); BEMA restarts from the resumed "
                 "weights."
             )
             return
-        tensors = load_file(path, device=str(self.device))
+        with safe_open(path, framework="pt", device=str(self.device)) as f:
+            saved_step = (f.metadata() or {}).get("global_step")
+            if saved_step != str(step):
+                logger.warning(
+                    f"The BEMA state in {checkpoint} belongs to step {saved_step}, and the run resumes at step {step}; "
+                    "BEMA restarts from the resumed weights."
+                )
+                return
+            tensors = {key: f.get_tensor(key) for key in f.keys()}
         for name, theta0, ema in zip(self.param_names, self.theta0_params, self.ema_params, strict=True):
             theta0.copy_(tensors[f"theta0.{name}"])
             ema.copy_(tensors[f"ema.{name}"])
         running = {k[len("running.") :]: v for k, v in tensors.items() if k.startswith("running.")}
         self.running_model.load_state_dict(running)
+
+    @torch.no_grad()
+    def _save_state(self, checkpoint: str, step: int) -> str:
+        # θ₀, the EMA and the BEMA model change during training, so they go into the checkpoint
+        tensors = {}
+        for name, theta0, ema in zip(self.param_names, self.theta0_params, self.ema_params, strict=True):
+            tensors[f"theta0.{name}"] = theta0.detach().cpu().contiguous()
+            tensors[f"ema.{name}"] = ema.detach().cpu().contiguous()
+        for key, value in self.running_model.state_dict().items():
+            tensors[f"running.{key}"] = value.detach().cpu().clone().contiguous()  # tied weights share storage
+        path = os.path.join(checkpoint, BEMA_STATE_NAME)
+        # The step tells the checkpoint that the state belongs to, for example in a Hub folder pushed at every save
+        save_file(tensors, path, metadata={"global_step": str(step)})
+        self._saved_step = step
+        return path
+
+    def _push_state(self, args: TrainingArguments, path: str, step: int):
+        # Before transformers 5.0, the Trainer pushes a checkpoint before `on_save`, so the BEMA state follows it
+        if self._hub_repo_id is None:
+            repo_name = args.hub_model_id or Path(args.output_dir).absolute().name
+            repo = create_repo(repo_name, token=args.hub_token, private=args.hub_private_repo, exist_ok=True)
+            self._hub_repo_id = repo.repo_id
+        folder = "last-checkpoint" if args.hub_strategy == HubStrategy.CHECKPOINT else Path(path).parent.name
+        upload_file(
+            path_or_fileobj=path,
+            path_in_repo=f"{folder}/{BEMA_STATE_NAME}",
+            repo_id=self._hub_repo_id,
+            token=args.hub_token,
+            revision=args.hub_revision,
+            commit_message=f"BEMA state, step {step}",
+            run_as_future=True,
+        )
 
     def _ema_beta(self, step: int) -> float:
         """Compute the EMA decay factor βₜ = (ρ + γ·t)⁻ᵏᵃᵖᵖᵃ."""
@@ -793,19 +874,27 @@ class BEMACallback(TrainerCallback):
             self._update_bema_weights(step)
             logger.info(f"Updated BEMA weights at step {step}")
 
-    @torch.no_grad()
-    def on_save(self, args: TrainingArguments, state: TrainerState, control: TrainerControl, **kwargs):
-        # θ₀, the EMA and the BEMA model change during training, so they go into the checkpoint
-        if self.running_model is None or not state.is_world_process_zero:
+    def on_push_begin(self, args: TrainingArguments, state: TrainerState, control: TrainerControl, **kwargs):
+        # The Trainer pushes a checkpoint while it saves it, before `on_save`, so the BEMA state goes into the
+        # checkpoint folder before the push
+        if self.running_model is None or not state.is_world_process_zero or self._saved_step == state.global_step:
             return
-        tensors = {}
-        for name, theta0, ema in zip(self.param_names, self.theta0_params, self.ema_params, strict=True):
-            tensors[f"theta0.{name}"] = theta0.detach().cpu().contiguous()
-            tensors[f"ema.{name}"] = ema.detach().cpu().contiguous()
-        for key, value in self.running_model.state_dict().items():
-            tensors[f"running.{key}"] = value.detach().cpu().clone().contiguous()  # tied weights share storage
-        output_dir = os.path.join(args.output_dir, f"{PREFIX_CHECKPOINT_DIR}-{state.global_step}")
-        save_file(tensors, os.path.join(output_dir, BEMA_STATE_NAME))
+        checkpoint = self._checkpoint_dir(args, state)
+        if _pushes_checkpoints(args) and checkpoint is not None and os.path.isdir(checkpoint):
+            self._save_state(checkpoint, state.global_step)
+
+    def on_save(self, args: TrainingArguments, state: TrainerState, control: TrainerControl, **kwargs):
+        if self.running_model is None or not state.is_world_process_zero or self._saved_step == state.global_step:
+            return
+        checkpoint = self._checkpoint_dir(args, state)
+        if checkpoint is None:
+            return
+        if not os.path.isdir(checkpoint):
+            logger.warning(f"Checkpoint folder {checkpoint} not found, so it holds no BEMA state.")
+            return
+        path = self._save_state(checkpoint, state.global_step)
+        if args.push_to_hub and _pushes_checkpoints(args) and not _SUPPORTS_ON_PUSH_BEGIN:
+            self._push_state(args, path, state.global_step)
 
     @torch.no_grad()
     def on_train_end(self, args: TrainingArguments, state: TrainerState, control: TrainerControl, **kwargs):

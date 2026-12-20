@@ -13,12 +13,23 @@
 # limitations under the License.
 
 import json
+import logging
 import os
+import shutil
 from unittest.mock import call, patch
 
 import torch
 from datasets import load_dataset
-from transformers import AutoModelForCausalLM, AutoTokenizer, GenerationConfig, Trainer, TrainingArguments
+from safetensors import safe_open
+from transformers import (
+    AutoModelForCausalLM,
+    AutoTokenizer,
+    GenerationConfig,
+    Trainer,
+    TrainerControl,
+    TrainerState,
+    TrainingArguments,
+)
 
 from trl import BEMACallback, LogCompletionsCallback
 
@@ -156,35 +167,125 @@ class TestBEMACallback(TrlTestCase):
         assert os.path.isdir(bema_path), "BEMA directory was not created"
         AutoModelForCausalLM.from_pretrained(bema_path)
 
+    def _make_trainer(self, model, **kwargs):
+        training_args = TrainingArguments(max_steps=4, save_steps=2, report_to="none", **kwargs)
+        bema_callback = BEMACallback(update_freq=1, update_after=1)
+        trainer = Trainer(
+            model=model,
+            args=training_args,
+            train_dataset=self.dataset["train"],
+            processing_class=self.tokenizer,
+            callbacks=[bema_callback],
+        )
+        return trainer, bema_callback
+
+    def _new_model(self):
+        model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5")
+        model.config.pad_token_id = self.tokenizer.pad_token_id
+        return model
+
     def test_resume_restores_bema_state(self):
         """A resumed run continues from the BEMA state of its checkpoint, so its BEMA model matches the uninterrupted
         run's."""
-
-        def make_trainer(model):
-            training_args = TrainingArguments(output_dir=self.tmp_dir, max_steps=4, save_steps=2, report_to="none")
-            bema_callback = BEMACallback(update_freq=1, update_after=1)
-            trainer = Trainer(
-                model=model,
-                args=training_args,
-                train_dataset=self.dataset["train"],
-                processing_class=self.tokenizer,
-                callbacks=[bema_callback],
-            )
-            return trainer, bema_callback
-
-        trainer, bema_callback = make_trainer(self.model)
+        trainer, bema_callback = self._make_trainer(self.model, output_dir=self.tmp_dir)
         trainer.train()
         uninterrupted = {n: param.clone() for n, param in bema_callback.running_model.named_parameters()}
 
-        model = AutoModelForCausalLM.from_pretrained("trl-internal-testing/tiny-Qwen2ForCausalLM-2.5")
-        model.config.pad_token_id = self.tokenizer.pad_token_id
-        resumed_trainer, resumed_callback = make_trainer(model)
+        resumed_trainer, resumed_callback = self._make_trainer(self._new_model(), output_dir=self.tmp_dir)
         resumed_trainer.train(resume_from_checkpoint=os.path.join(self.tmp_dir, "checkpoint-2"))
         for n, param in uninterrupted.items():
             torch.testing.assert_close(
                 resumed_callback.running_model.get_parameter(n), param, msg=f"BEMA parameter {n} differs."
             )
-        assert os.path.isfile(os.path.join(self.tmp_dir, "checkpoint-2", "bema_state.safetensors"))
+        with safe_open(os.path.join(self.tmp_dir, "checkpoint-2", "bema_state.safetensors"), framework="pt") as f:
+            assert f.metadata()["global_step"] == "2"
+
+    def test_resume_from_checkpoint_outside_output_dir(self):
+        """A checkpoint outside `output_dir`, set as `resume_from_checkpoint`, gives the resumed run its BEMA state."""
+        trainer, bema_callback = self._make_trainer(self.model, output_dir=os.path.join(self.tmp_dir, "first"))
+        trainer.train()
+        uninterrupted = {n: param.clone() for n, param in bema_callback.running_model.named_parameters()}
+
+        checkpoint = os.path.join(self.tmp_dir, "moved", "checkpoint-2")
+        shutil.copytree(os.path.join(self.tmp_dir, "first", "checkpoint-2"), checkpoint)
+        resumed_trainer, resumed_callback = self._make_trainer(
+            self._new_model(), output_dir=os.path.join(self.tmp_dir, "second"), resume_from_checkpoint=checkpoint
+        )
+        resumed_trainer.train(resume_from_checkpoint=checkpoint)
+        for n, param in uninterrupted.items():
+            torch.testing.assert_close(
+                resumed_callback.running_model.get_parameter(n), param, msg=f"BEMA parameter {n} differs."
+            )
+
+    def test_resume_refuses_state_of_another_step(self, caplog):
+        """A BEMA state saved at another step than the resumed one stays unused: BEMA restarts from the resumed
+        weights."""
+        trainer, _ = self._make_trainer(self.model, output_dir=self.tmp_dir)
+        trainer.train()
+        # The checkpoint folder holds the BEMA state of a later step, as a Hub folder pushed at every save can
+        checkpoint = os.path.join(self.tmp_dir, "checkpoint-2")
+        shutil.copy(os.path.join(self.tmp_dir, "checkpoint-4", "bema_state.safetensors"), checkpoint)
+
+        resumed_trainer, resumed_callback = self._make_trainer(self._new_model(), output_dir=self.tmp_dir)
+        with caplog.at_level(logging.WARNING, logger="trl.trainer.callbacks"):
+            resumed_trainer.train(resume_from_checkpoint=checkpoint)
+        assert "belongs to step 4" in caplog.text
+        resumed_weights = AutoModelForCausalLM.from_pretrained(checkpoint)
+        for name, theta0 in zip(resumed_callback.param_names, resumed_callback.theta0_params, strict=True):
+            torch.testing.assert_close(theta0, resumed_weights.get_parameter(name), msg=f"θ₀ of {name} differs.")
+
+    def test_trial_checkpoint_folder(self):
+        """Under `hyperparameter_search`, a trial saves its checkpoints in a run folder named after the trial."""
+        training_args = TrainingArguments(output_dir=self.tmp_dir, report_to="none")
+        bema_callback = BEMACallback()
+        state = TrainerState(is_hyper_param_search=True, trial_name="trial-0")
+        bema_callback.on_train_begin(training_args, state, TrainerControl(), model=self.model)
+        checkpoint = os.path.join(self.tmp_dir, "trial-0", "checkpoint-2")
+        os.makedirs(checkpoint)
+        state.global_step = 2
+        bema_callback.on_save(training_args, state, TrainerControl())
+        assert os.path.isfile(os.path.join(checkpoint, "bema_state.safetensors"))
+
+    def test_trial_without_name(self, caplog):
+        """The run folder of a trial without a name is unknown to the callback: it warns and saves no BEMA state, not
+        even in a checkpoint folder of `output_dir`."""
+        training_args = TrainingArguments(output_dir=self.tmp_dir, report_to="none")
+        bema_callback = BEMACallback()
+        state = TrainerState(is_hyper_param_search=True)
+        with caplog.at_level(logging.WARNING, logger="trl.trainer.callbacks"):
+            bema_callback.on_train_begin(training_args, state, TrainerControl(), model=self.model)
+        assert "hp_name" in caplog.text
+        checkpoint = os.path.join(self.tmp_dir, "checkpoint-2")  # a checkpoint of another run
+        os.makedirs(checkpoint)
+        state.global_step = 2
+        bema_callback.on_save(training_args, state, TrainerControl())
+        assert not os.path.exists(os.path.join(checkpoint, "bema_state.safetensors"))
+
+    def test_missing_checkpoint_folder(self, caplog):
+        """Without a checkpoint folder, the callback warns and saves no BEMA state."""
+        training_args = TrainingArguments(output_dir=self.tmp_dir, report_to="none")
+        bema_callback = BEMACallback()
+        state = TrainerState()
+        bema_callback.on_train_begin(training_args, state, TrainerControl(), model=self.model)
+        state.global_step = 2
+        with caplog.at_level(logging.WARNING, logger="trl.trainer.callbacks"):
+            bema_callback.on_save(training_args, state, TrainerControl())
+        assert "not found" in caplog.text
+        assert not os.path.exists(os.path.join(self.tmp_dir, "checkpoint-2"))
+
+    def test_state_in_checkpoint_before_push(self):
+        """The Trainer pushes a checkpoint to the Hub before `on_save`, so the BEMA state is in the checkpoint folder
+        from `on_push_begin` on."""
+        training_args = TrainingArguments(output_dir=self.tmp_dir, hub_strategy="checkpoint", report_to="none")
+        bema_callback = BEMACallback()
+        state = TrainerState()
+        bema_callback.on_train_begin(training_args, state, TrainerControl(), model=self.model)
+        checkpoint = os.path.join(self.tmp_dir, "checkpoint-2")
+        os.makedirs(checkpoint)
+        state.global_step = 2
+        bema_callback.on_push_begin(training_args, state, TrainerControl())
+        with safe_open(os.path.join(checkpoint, "bema_state.safetensors"), framework="pt") as f:
+            assert f.metadata()["global_step"] == "2"
 
     def test_update_frequency_0(self):
         """Test that BEMA callback respects the update frequency."""
