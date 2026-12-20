@@ -2206,12 +2206,13 @@ class RLOOTrainer(_BaseTrainer):
         else:
             model_name = self.args.hub_model_id.split("/")[-1]
         self.create_model_card(model_name=model_name)
-        super()._save_checkpoint(model, trial)
         if self.args.sync_ref_model and self.ref_model is not None:
-            # the synchronized reference model changes during training, so it is part of the checkpoint
+            # The synchronized reference model changes during training, so it is part of the checkpoint. It is saved
+            # first, because the checkpoint is pushed to the Hub while it is saved.
             checkpoint_folder = f"{PREFIX_CHECKPOINT_DIR}-{self.state.global_step}"
             output_dir = os.path.join(self._get_output_dir(trial=trial), checkpoint_folder)
             SyncRefModelCallback.save_ref_model(self.ref_model, output_dir, self.args.should_save)
+        super()._save_checkpoint(model, trial)
 
     def _load_optimizer_and_scheduler(self, checkpoint):
         super()._load_optimizer_and_scheduler(checkpoint)

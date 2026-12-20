@@ -35,6 +35,7 @@ from transformers.testing_utils import torch_device
 from transformers.utils import is_peft_available
 
 from trl import DPOConfig, DPOTrainer
+from trl.trainer.callbacks import SyncRefModelCallback
 from trl.trainer.dpo_trainer import DataCollatorForPreference, DataCollatorForVisionPreference
 from trl.trainer.utils import use_adapter
 
@@ -313,6 +314,42 @@ class TestDPOTrainer(TrlTestCase):
         for name, param in trainer.ref_model.named_parameters():
             if name in checkpoint:
                 torch.testing.assert_close(param.full_tensor().cpu(), checkpoint[name].to(param.dtype), msg=name)
+
+    @pytest.mark.skipif("TRL_TEST_FSDP_OUTPUT_DIR" not in os.environ, reason="launched by tests/distributed")
+    def test_fsdp_synced_ref_model_checkpoint(self):
+        # FSDP2 shards the reference model: the checkpoint holds its full parameters, and loading the checkpoint gives
+        # every process its shards back
+        output_dir = os.environ["TRL_TEST_FSDP_OUTPUT_DIR"]
+        dataset = load_dataset("trl-internal-testing/zen", "conversational_preference", split="train")
+        training_args = DPOConfig(
+            output_dir=output_dir,
+            sync_ref_model=True,
+            fsdp="full_shard",
+            fsdp_config={"fsdp_version": 2},
+            report_to="none",
+        )
+        trainer = DPOTrainer(
+            model="trl-internal-testing/tiny-Qwen2ForCausalLM-2.5", args=training_args, train_dataset=dataset
+        )
+        ref_model = trainer.ref_model
+        with torch.no_grad():
+            for param in ref_model.parameters():
+                param.add_(1.0)  # the reference model moves away from the pretrained one, as synchronization does
+        expected = {n: param.full_tensor().cpu() for n, param in ref_model.named_parameters()}
+
+        checkpoint = os.path.join(output_dir, "checkpoint-1")
+        SyncRefModelCallback.save_ref_model(ref_model, checkpoint, training_args.should_save)
+        trainer.accelerator.wait_for_everyone()
+        saved = load_file(os.path.join(checkpoint, "sync_ref_model.safetensors"))
+        for n, param in expected.items():
+            torch.testing.assert_close(saved[n], param, msg=f"Saved ref parameter {n} differs.")
+
+        with torch.no_grad():
+            for param in ref_model.parameters():
+                param.zero_()
+        assert SyncRefModelCallback.load_ref_model(ref_model, checkpoint)
+        for n, param in ref_model.named_parameters():
+            torch.testing.assert_close(param.full_tensor().cpu(), expected[n], msg=f"Ref parameter {n} differs.")
 
     @pytest.mark.parametrize(("attn_implementation", "expected"), [("sdpa", 128), ("eager", None)])
     @require_cudnn_sdpa

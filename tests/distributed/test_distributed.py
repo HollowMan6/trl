@@ -133,6 +133,25 @@ class TestDistributed(TrlTestCase):
             {**os.environ, "TRL_TEST_FSDP_OUTPUT_DIR": self.tmp_dir},
         )
 
+    def test_dpo_fsdp2_synced_ref_model_checkpoint(self):
+        run_command(
+            [
+                "torchrun",
+                "--nproc_per_node",
+                "2",
+                "-m",
+                "pytest",
+                "tests/test_dpo_trainer.py",
+                "-k",
+                "test_fsdp_synced_ref_model_checkpoint",
+                "-x",
+                "-q",
+                "-p",
+                "no:cacheprovider",
+            ],
+            {**os.environ, "TRL_TEST_FSDP_OUTPUT_DIR": self.tmp_dir},
+        )
+
     @pytest.mark.parametrize(
         "test_file", ["test_async_grpo_trainer.py", "experimental/test_async_distillation_trainer.py"]
     )

@@ -22,6 +22,8 @@ from accelerate import Accelerator
 from accelerate.state import AcceleratorState
 from accelerate.utils import gather_object
 from safetensors.torch import load_file, save_file
+from torch.distributed.fsdp import FSDPModule
+from torch.distributed.fsdp.fully_sharded_data_parallel import FullyShardedDataParallel as FSDP
 from transformers import (
     GenerationConfig,
     PreTrainedModel,
@@ -178,26 +180,53 @@ class SyncRefModelCallback(TrainerCallback):
     def save_ref_model(ref_model, output_dir: str, should_save: bool):
         """
         Save the parameters of the synchronized reference model to `output_dir`, the checkpoint folder. Every process
-        calls it; the process with `should_save` writes the file.
+        calls it; the process with `should_save` writes the file. Under FSDP, the main process alone gathers the full
+        parameters and writes them.
         """
+        path = os.path.join(output_dir, SYNC_REF_MODEL_NAME)
+        if isinstance(ref_model, (FSDP, FSDPModule)):
+            from torch.distributed.checkpoint.state_dict import StateDictOptions, get_model_state_dict
+
+            # FSDP shards the reference model, so its full state dict is gathered on the main process
+            options = StateDictOptions(full_state_dict=True, cpu_offload=True)
+            state = get_model_state_dict(ref_model, options=options)
+            if should_save and torch.distributed.get_rank() == 0:
+                os.makedirs(output_dir, exist_ok=True)
+                save_file(state, path)
+            return
         with SyncRefModelCallback._gathered_parameters(ref_model):
             if should_save:
+                os.makedirs(output_dir, exist_ok=True)
                 state = {name: param.detach().cpu().contiguous() for name, param in ref_model.named_parameters()}
-                save_file(state, os.path.join(output_dir, SYNC_REF_MODEL_NAME))
+                save_file(state, path)
 
     @staticmethod
     def load_ref_model(ref_model, checkpoint: str) -> bool:
         """
-        Load the parameters of the synchronized reference model from the checkpoint folder `checkpoint`. Returns `False`
-        when the checkpoint holds no reference model, for example one saved by an earlier version of TRL.
+        Load the parameters of the synchronized reference model from the checkpoint folder `checkpoint`. Every process
+        calls it. Returns `False` when the checkpoint holds no reference model, for example one saved by an earlier
+        version of TRL.
         """
         path = os.path.join(checkpoint, SYNC_REF_MODEL_NAME)
-        if not os.path.isfile(path):
+        is_fsdp = isinstance(ref_model, (FSDP, FSDPModule))
+        found = [os.path.isfile(path)]
+        if is_fsdp:
+            # Only the main process reads the file, so its answer holds for every process
+            torch.distributed.broadcast_object_list(found, src=0)
+        if not found[0]:
             logger.warning(
                 f"Checkpoint {checkpoint} holds no synchronized reference model ({SYNC_REF_MODEL_NAME}); the resumed "
                 "run starts from the reference model as built."
             )
             return False
+        if is_fsdp:
+            from torch.distributed.checkpoint.state_dict import StateDictOptions, set_model_state_dict
+
+            # The main process sends every process its shards of the full state dict
+            state = load_file(path) if torch.distributed.get_rank() == 0 else {}
+            options = StateDictOptions(full_state_dict=True, broadcast_from_rank0=True)
+            set_model_state_dict(ref_model, state, options=options)
+            return True
         state = load_file(path)
         with torch.no_grad(), SyncRefModelCallback._gathered_parameters(ref_model):
             if SyncRefModelCallback._is_writer():
